@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>The Birth of a Pea</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+  }
+  canvas { display: block; position: fixed; inset: 0; cursor: crosshair; }
+  #title {
+    position: fixed;
+    left: 40px;
+    bottom: 32px;
+    color: #e6f7b8;
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: clamp(18px, 2.4vw, 30px);
+    letter-spacing: 0.14em;
+    text-shadow: 0 0 14px rgba(140, 220, 80, 0.7);
+    pointer-events: none;
+  }
+  #stage {
+    margin-top: 6px;
+    font-family: Arial, sans-serif;
+    font-size: 0.42em;
+    letter-spacing: 0.3em;
+    color: #ffd58a;
+    opacity: 0.85;
+  }
+  #hint {
+    margin-top: 8px;
+    font-family: Arial, sans-serif;
+    font-size: 0.42em;
+    letter-spacing: 0.3em;
+    opacity: 0.55;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="title">The Birth of a Pea
+  <div id="stage">SEED</div>
+  <div id="hint">CLICK TO RIPPLE · HOLD TO GATHER · WHEEL TO SCRUB TIME · SPACE TO PAUSE · R TO RESTART · S TO SAVE</div>
+</div>
+
+<script>
+// ---------- Setup ----------
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const stageEl = document.getElementById('stage');
+
+const TAU = Math.PI * 2;
+const CYCLE = 44;          // seconds for one full life of the plant
+const GROUND = 0.74;       // ground line as a fraction of screen height
+
+let W, H, S, DPR;
+let particles = [];
+let segments = [];
+let motes = [];
+let ripples = [];
+let clock = 0;
+let paused = false;
+let lastTs = performance.now();
+let currentStage = '';
+const mouse = { x: -1e4, y: -1e4, active: false, down: false };
+
+const COL = {
+  seed: [255, 214, 120],
+  root: [212, 158, 78],
+  stem: [140, 220, 80],
+  leaf: [120, 230, 90],
+  pod:  [190, 235, 110],
+  pea:  [225, 255, 140],
+};
+
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+const easeOut = x => 1 - Math.pow(1 - x, 3);
+
+// ---------- Plant geometry ----------
+// Units are normalised: 1 = S pixels, y grows downward, ground line = 0.
+
+function addPoint(x, y, b, kind) {
+  particles.push({
+    x, y, b, kind,
+    sx: rnd(-0.8, 0.8), sy: rnd(-1.0, 0.2),   // scattered start for the seed
+    ph: Math.random() * TAU,
+    ox: 0, oy: 0                               // mouse displacement
+  });
+}
+
+// A straight piece of the plant: particles spread along it, born over time
+function addSeg(x1, y1, x2, y2, b, d, kind) {
+  segments.push({ x1, y1, x2, y2, b, d, kind });
+  const n = Math.max(1, Math.round(Math.hypot(x2 - x1, y2 - y1) * 110));
+  for (let i = 0; i < n; i++) {
+    const f = (i + Math.random()) / n;
+    addPoint(x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, b + d * f, kind);
+  }
+}
+
+// A closed or open outline made of connected pieces
+function outline(pts, b, d, kind) {
+  const n = pts.length - 1;
+  for (let i = 0; i < n; i++) {
+    addSeg(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], b + d * i / n, d / n, kind);
+  }
+}
+
+// Branching roots and twigs (recursive)
+function branch(x, y, ang, len, depth, b0, d, kind) {
+  if (depth <= 0 || len < 0.012) return;
+  const steps = Math.max(2, Math.round(len / 0.02));
+  const sl = len / steps;
+  let px = x, py = y, a = ang;
+
+  for (let i = 0; i < steps; i++) {
+    a += rnd(-0.1, 0.1);
+    const nx = px + Math.cos(a) * sl;
+    const ny = py + Math.sin(a) * sl;
+    addSeg(px, py, nx, ny, b0 + d * i / steps, d / steps, kind);
+    px = nx; py = ny;
+
+    if (depth >= 3 && Math.random() < 0.3) {   // small side twigs
+      const side = Math.random() < 0.5 ? 1 : -1;
+      branch(px, py, a + side * rnd(0.6, 1.0), len * 0.35, depth - 2, b0 + d * i / steps, d * 0.6, kind);
+    }
+  }
+
+  const k = depth >= 3 ? (Math.random() < 0.6 ? 3 : 2) : (Math.random() < 0.5 ? 2 : 1);
+  for (let j = 0; j < k; j++) {
+    const spread = k === 1 ? rnd(-0.2, 0.2) : (j - (k - 1) / 2) * rnd(0.45, 0.7);
+    branch(px, py, a + spread, len * rnd(0.6, 0.72), depth - 1, b0 + d * 0.9, d * 0.5, kind);
+  }
+}
+
+// Leaf: a teardrop outline with a midrib
+function leaf(bx, by, ang, L, w, b, d) {
+  const ax = Math.cos(ang), ay = Math.sin(ang);
+  const qx = -ay, qy = ax;
+  const half = t => w * Math.pow(Math.sin(Math.PI * t), 0.8);
+  const N = 30, pts = [];
+  for (let i = 0; i <= N; i++) {
+    const t = i / N, h = half(t);
+    pts.push([bx + ax * L * t + qx * h, by + ay * L * t + qy * h]);
+  }
+  for (let i = N; i >= 0; i--) {
+    const t = i / N, h = half(t);
+    pts.push([bx + ax * L * t - qx * h, by + ay * L * t - qy * h]);
+  }
+  outline(pts, b, d, 'leaf');
+  addSeg(bx, by, bx + ax * L, by + ay * L, b, d, 'leaf');
+}
+
+// Pod: a drooping, elongated shape. Returns its centreline function.
+function pod(bx, by, ang, L, w, b, d) {
+  const ax = Math.cos(ang), ay = Math.sin(ang);
+  const C = t => [bx + ax * L * t, by + ay * L * t + 0.35 * L * t * t];
+  const N = 40, up = [], dn = [];
+  for (let i = 0; i <= N; i++) {
+    const t = i / N;
+    const [x, y] = C(t);
+    const [x1, y1] = C(Math.max(0, t - 0.01));
+    const [x2, y2] = C(Math.min(1, t + 0.01));
+    const tx = x2 - x1, ty = y2 - y1, m = Math.hypot(tx, ty) || 1;
+    const nx = -ty / m, ny = tx / m;
+    const hw = w * Math.pow(Math.sin(Math.PI * t), 0.7);
+    up.push([x + nx * hw, y + ny * hw]);
+    dn.push([x - nx * hw, y - ny * hw]);
+  }
+  outline([...up, ...dn.reverse()], b, d, 'pod');
+  return C;
+}
+
+// A pea: a ring of particles inside the pod
+function peaCircle(cx, cy, r, b, d) {
+  const N = 20, pts = [];
+  for (let i = 0; i <= N; i++) {
+    const a = i / N * TAU;
+    pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]);
+  }
+  outline(pts, b, d, 'pea');
+}
+
+function buildPlant() {
+  particles = [];
+  segments = [];
+
+  // 1. Seed: a pea sitting on the ground, filled with particles
+  for (let i = 0; i < 520; i++) {
+    const a = Math.random() * TAU, r = Math.sqrt(Math.random());
+    const rx = 0.052 * (1 + 0.05 * Math.sin(3 * a));
+    const ry = 0.042 * (1 + 0.03 * Math.cos(2 * a));
+    addPoint(Math.cos(a) * rx * r, -0.042 + Math.sin(a) * ry * r, 0, 'seed');
+  }
+
+  // 2. Roots: three main roots that branch underground
+  for (const s of [-0.55, 0, 0.55]) {
+    branch(0, 0, Math.PI / 2 + s, 0.22, 4, 0.12, 0.34, 'root');
+  }
+
+  // 3. Stem: a gently curving trunk growing upward
+  const stemXY = t => [0.012 * Math.sin(t * Math.PI * 1.4) * t, -0.075 - 0.36 * t];
+  const SN = 40;
+  for (let i = 0; i < SN; i++) {
+    const [x1, y1] = stemXY(i / SN);
+    const [x2, y2] = stemXY((i + 1) / SN);
+    addSeg(x1, y1, x2, y2, 0.25 + 0.3 * i / SN, 0.3 / SN, 'stem');
+  }
+
+  // 4. Seed leaves (cotyledons) splitting from the top of the seed
+  for (const s of [-1, 1]) {
+    leaf(0, -0.075, -Math.PI / 2 + s * 0.5, 0.06, 0.02, 0.34, 0.12);
+  }
+
+  // 5. True leaves along the stem
+  const leaves = [
+    { t: 0.30, side: 1,  L: 0.14 },
+    { t: 0.48, side: -1, L: 0.12 },
+    { t: 0.66, side: 1,  L: 0.10 },
+  ];
+  leaves.forEach((l, i) => {
+    const [bx, by] = stemXY(l.t);
+    const ang = l.side > 0 ? -0.7 : Math.PI + 0.7;
+    leaf(bx, by, ang, l.L, 0.04, 0.45 + i * 0.07, 0.12);
+  });
+
+  // 6. Pods hanging from the upper stem, each with three peas inside
+  const pods = [
+    { t: 0.62, side: -1, L: 0.13 },
+    { t: 0.76, side: 1,  L: 0.12 },
+    { t: 0.88, side: -1, L: 0.10 },
+  ];
+  pods.forEach((p, i) => {
+    const [bx, by] = stemXY(p.t);
+    const ang = p.side > 0 ? 0.55 : Math.PI - 0.55;
+    const C = pod(bx, by, ang, p.L, 0.03, 0.6 + i * 0.06, 0.12);
+    for (const tt of [0.3, 0.52, 0.74]) {
+      const [px, py] = C(tt);
+      peaCircle(px, py, 0.0095, 0.8 + i * 0.03 + tt * 0.03, 0.08);
+    }
+  });
+}
+
+function buildMotes() {
+  motes = [];
+  for (let i = 0; i < 160; i++) {
+    motes.push({ x: Math.random(), y: Math.random(), s: rnd(0.3, 1), ph: Math.random() * TAU });
+  }
+}
+
+// ---------- Layout ----------
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  S = Math.min(H * 0.7, W * 0.45);
+}
+
+// ---------- Frame ----------
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastTs) / 1000);
+  lastTs = now;
+  if (!paused) clock += dt;
+
+  const g = (((clock % CYCLE) + CYCLE) % CYCLE) / CYCLE;   // 0..1 life cycle
+  const fade = g > 0.93 ? 1 - (g - 0.93) / 0.07 : 1;      // dissolve before restarting
+  const gy = GROUND * H;
+
+  ripples = ripples.filter(r => now - r.t0 < 2000);
+
+  const stage = g < 0.12 ? 'SEED' : g < 0.45 ? 'ROOTS' : g < 0.62 ? 'STEM & LEAVES' : g < 0.84 ? 'POD' : 'PEAS';
+  if (stage !== currentStage) {
+    currentStage = stage;
+    stageEl.textContent = stage;
+  }
+
+  // Background
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = 'lighter';
+
+  // Floating motes
+  for (const m of motes) {
+    const y = (((m.y - clock * m.s * 0.01) % 1) + 1) % 1;
+    const x = m.x + Math.sin(clock * 0.3 + m.ph) * 0.01;
+    const a = 0.15 + 0.1 * Math.sin(clock + m.ph);
+    ctx.fillStyle = `rgba(255, 200, 110, ${a})`;
+    ctx.beginPath();
+    ctx.arc(x * W, y * H, 1.2 * m.s, 0, TAU);
+    ctx.fill();
+  }
+
+  // Soft glow under the plant
+  const gg = ctx.createRadialGradient(W / 2, gy, 0, W / 2, gy, S * 0.5);
+  gg.addColorStop(0, `rgba(120, 200, 70, ${0.12 * fade})`);
+  gg.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = gg;
+  ctx.beginPath();
+  ctx.arc(W / 2, gy, S * 0.5, 0, TAU);
+  ctx.fill();
+
+  // Glow around the seed
+  const sy = gy - 0.042 * S;
+  const sg = ctx.createRadialGradient(W / 2, sy, 0, W / 2, sy, S * 0.09);
+  sg.addColorStop(0, `rgba(255, 220, 130, ${(0.08 + 0.05 * Math.sin(clock * 1.2)) * fade})`);
+  sg.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = sg;
+  ctx.beginPath();
+  ctx.arc(W / 2, sy, S * 0.09, 0, TAU);
+  ctx.fill();
+
+  // Traces: each piece of the plant draws in as it is born
+  ctx.lineWidth = 0.8;
+  for (const s of segments) {
+    const a = clamp((g - s.b) / 0.02) * fade;
+    if (a <= 0) continue;
+    const c = COL[s.kind];
+    ctx.strokeStyle = `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${0.22 * a})`;
+    ctx.beginPath();
+    ctx.moveTo(W / 2 + s.x1 * S, gy + s.y1 * S);
+    ctx.lineTo(W / 2 + s.x2 * S, gy + s.y2 * S);
+    ctx.stroke();
+  }
+
+  // Particles: individual contributions
+  for (const p of particles) {
+    // Seed particles drift in from scattered positions during the first 12%
+    let hx = p.x, hy = p.y;
+    if (p.kind === 'seed') {
+      const gp = easeOut(clamp(g / 0.12));
+      hx = p.sx + (p.x - p.sx) * gp;
+      hy = p.sy + (p.y - p.sy) * gp;
+    }
+
+    const a = clamp((g - p.b) / 0.02) * fade;
+    if (a <= 0) continue;
+
+    // Gentle sway, stronger higher up the plant
+    const sway = clamp(-hy / 0.4);
+    const bx = W / 2 + hx * S + Math.sin(clock * 0.9 + p.ph) * 1.6 * sway;
+    const by = gy + hy * S + Math.cos(clock * 0.7 + p.ph * 1.3) * 1.0 * sway;
+
+    // Cursor: hover pushes particles away, holding pulls them in
+    const dx = bx - mouse.x, dy = by - mouse.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    let tx = 0, ty = 0;
+    if (mouse.active && dist < 130) {
+      const f = (1 - dist / 130) * (mouse.down ? -1 : 1) * 30;
+      tx = dx / dist * f;
+      ty = dy / dist * f;
+    }
+    p.ox += (tx - p.ox) * 0.12;
+    p.oy += (ty - p.oy) * 0.12;
+    const px = bx + p.ox, py = by + p.oy;
+
+    // Click ripples brighten the particles they pass
+    let boost = 0;
+    for (const r of ripples) {
+      const age = (now - r.t0) / 1000;
+      const R = age * 650;
+      const dd = Math.hypot(px - r.x, py - r.y);
+      boost += Math.exp(-Math.pow((dd - R) / 28, 2)) * (1 - age / 2);
+    }
+    boost = Math.min(boost, 1.5);
+
+    const c = COL[p.kind];
+    const al = Math.min(1, a * (0.9 + boost * 0.4));
+    ctx.fillStyle = `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${0.22 * al})`;
+    ctx.beginPath();
+    ctx.arc(px, py, 3.4 + boost * 2.5, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = `rgba(255, 248, 220, ${al})`;
+    ctx.beginPath();
+    ctx.arc(px, py, 1.3 + boost * 0.5, 0, TAU);
+    ctx.fill();
+  }
+
+  requestAnimationFrame(frame);
+}
+
+// ---------- Input ----------
+function setPointer(x, y) {
+  mouse.x = x;
+  mouse.y = y;
+  mouse.active = true;
+}
+window.addEventListener('mousemove', e => setPointer(e.clientX, e.clientY));
+window.addEventListener('mouseleave', () => { mouse.active = false; mouse.down = false; });
+window.addEventListener('mousedown', e => {
+  setPointer(e.clientX, e.clientY);
+  mouse.down = true;
+  ripples.push({ x: e.clientX, y: e.clientY, t0: performance.now() });
+});
+window.addEventListener('mouseup', () => { mouse.down = false; });
+window.addEventListener('touchstart', e => {
+  const t = e.touches[0];
+  setPointer(t.clientX, t.clientY);
+  mouse.down = true;
+  ripples.push({ x: t.clientX, y: t.clientY, t0: performance.now() });
+}, { passive: true });
+window.addEventListener('touchmove', e => {
+  const t = e.touches[0];
+  setPointer(t.clientX, t.clientY);
+}, { passive: true });
+window.addEventListener('touchend', () => { mouse.down = false; mouse.active = false; });
+
+// Wheel scrubs through the growth cycle
+window.addEventListener('wheel', e => { clock += e.deltaY * 0.02; }, { passive: true });
+
+window.addEventListener('keydown', e => {
+  if (e.key === ' ') {
+    e.preventDefault();
+    paused = !paused;
+  }
+  if (e.key === 'r' || e.key === 'R') {
+    clock = 0;
+    ripples = [];
+  }
+  if (e.key === 's' || e.key === 'S') {
+    const a = document.createElement('a');
+    a.download = 'the-birth-of-a-pea.png';
+    a.href = canvas.toDataURL('image/png');
+    a.click();
+  }
+});
+
+window.addEventListener('resize', resize);
+
+// ---------- Start ----------
+resize();
+buildPlant();
+buildMotes();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
